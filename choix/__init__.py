@@ -35,7 +35,12 @@ from .utils import (
     log_likelihood_pairwise,
     log_likelihood_rankings,
     log_likelihood_top1,
+    pairwise_probabilities_posterior,
+    posterior_pairwise_probabilities,
+    posterior_probabilities,
+    posterior_probability,
     probabilities,
+    probabilities_posterior,
     rmse,
 )
 
@@ -67,6 +72,11 @@ __all__ = [
     "log_likelihood_pairwise",
     "log_likelihood_rankings",
     "log_likelihood_top1",
+    "pairwise_probabilities_posterior",
+    "posterior_pairwise_probabilities",
+    "posterior_probabilities",
+    "posterior_probability",
     "probabilities",
+    "probabilities_posterior",
     "rmse",
 ]

@@ -17,6 +17,7 @@ Functions that :ref:`generate parameters and data <generators>`.
    :nosignatures:
 
    choix.probabilities
+   choix.posterior_probabilities
    choix.footrule_dist
    choix.kendalltau_dist
 
@@ -83,6 +84,7 @@ Utilities
 ---------
 
 .. autofunction:: choix.probabilities
+.. autofunction:: choix.posterior_probabilities
 .. autofunction:: choix.footrule_dist
 .. autofunction:: choix.kendalltau_dist
 
