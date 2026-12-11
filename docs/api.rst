@@ -45,6 +45,8 @@ Functions that :ref:`process rankings <process-rankings>`.
    choix.opt_rankings
    choix.mm_rankings
    choix.log_likelihood_rankings
+   choix.log_likelihood_rankings_ties
+   choix.log_likelihood_tied_ranking
 
 Functions that :ref:`process top-1 lists <process-top1>`.
 
@@ -113,6 +115,8 @@ Processing rankings
 .. autofunction:: choix.opt_rankings
 .. autofunction:: choix.mm_rankings
 .. autofunction:: choix.log_likelihood_rankings
+.. autofunction:: choix.log_likelihood_rankings_ties
+.. autofunction:: choix.log_likelihood_tied_ranking
 
 
 .. _process-top1:

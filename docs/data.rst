@@ -120,6 +120,48 @@ The attentive reader will notice that this probability corresponds to that of
 an independent sequence of top-1 lists over the remaining alternatives.
 
 
+.. _data-rankings-ties:
+
+Rankings with ordered tie groups
+--------------------------------
+
+Rankings may contain *ties*: several items can be observed at the same rank,
+with no ordering relation between them. We represent such an observation as
+an **ordered sequence of tie groups**. Each group is a sequence of item
+identifiers that are tied with one another, and groups are ordered from most
+preferred to least preferred. For example,
+
+.. code-block:: python
+
+   ((0, 1), (2,), (3, 4))
+
+represents the event "items ``0`` and ``1`` are tied for first (in either
+order), item ``2`` is next, and items ``3`` and ``4`` are tied last (in either
+order)". A group containing a single item is just an ordinary ranking step, so
+a strictly ordered ranking such as ``(0, 1, 2)`` is equivalently
+``((0,), (1,), (2,))``.
+
+Under the Plackett–Luce model, the probability of a tied-ranking event is the
+**total** probability of all strict rankings compatible with the group order
+-- that is, all the ways of ordering the items inside each tie group. This
+makes the likelihood invariant to the order in which the items of a group are
+listed: expanding the same tie group in different orders no longer produces
+different probabilities. The function
+:func:`choix.log_likelihood_rankings_ties` computes the log-probability of
+these events. It uses a subset dynamic program whose cost grows as
+:math:`O(k \cdot 2^k)` for a tie group of size :math:`k` -- it never enumerates
+the :math:`k!` internal permutations, so a group with 12 items is handled
+efficiently and accurately. Adding a constant to every parameter (which shifts
+the reference zero of the preference scale) leaves the likelihood unchanged,
+and data consisting entirely of singleton groups give exactly the same result
+as :func:`choix.log_likelihood_rankings`.
+
+The same likelihood is also available for a single event through
+:func:`choix.log_likelihood_tied_ranking`, and the existing
+:func:`choix.log_likelihood_rankings` automatically dispatches to the
+tie-aware computation when it encounters grouped data.
+
+
 .. _data-network:
 
 Choices in a network

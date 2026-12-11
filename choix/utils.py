@@ -11,7 +11,7 @@ from scipy.linalg import solve_triangular
 from scipy.special import logsumexp
 from scipy.stats import kendalltau, rankdata
 
-from .typing import PairwiseData, RankingData, Top1Data
+from .typing import PairwiseData, RankingData, TiedRanking, TiedRankingData, Top1Data
 
 SQRT2 = math.sqrt(2.0)
 SQRT2PI = math.sqrt(2.0 * math.pi)
@@ -186,12 +186,269 @@ def log_likelihood_pairwise(data: PairwiseData, params: NDArray[np.float64]) -> 
 
 def log_likelihood_rankings(data: RankingData, params: NDArray[np.float64]) -> float:
     """Compute the log-likelihood of model parameters."""
-    loglik: float = 0.0
     params = np.asarray(params)
+    if _rankings_contain_tie_groups(data):
+        # The data use ordered tie groups; delegate to the dedicated
+        # implementation. Plain, strictly-ordered rankings keep the exact
+        # code path below (and therefore the exact same numerical result).
+        return log_likelihood_rankings_ties(cast(TiedRankingData, data), params)
+    loglik: float = 0.0
     for ranking in data:
         for i, winner in enumerate(ranking[:-1]):
             loglik -= logsumexp(params.take(ranking[i:]) - params[winner])  # pyright: ignore[reportOperatorIssue]
     return loglik
+
+
+def _is_item_id(value: Any) -> bool:
+    """Return whether ``value`` is a single item identifier (an integer)."""
+    return isinstance(value, (int, np.integer))
+
+
+def _ranking_has_tie_groups(ranking: Any) -> bool:
+    """Return whether a ranking is expressed as a sequence of tie groups.
+
+    A strict ranking is a flat sequence of integer item identifiers. A
+    ranking with ties is a sequence of blocks, where each block is itself a
+    sequence of item identifiers (a tie group); a bare integer block is
+    interpreted as a singleton group.
+    """
+    for block in ranking:
+        if not _is_item_id(block):
+            return True
+    return False
+
+
+def _rankings_contain_tie_groups(data: Any) -> bool:
+    """Return whether any ranking in ``data`` uses tie groups."""
+    try:
+        return any(_ranking_has_tie_groups(ranking) for ranking in data)
+    except TypeError:
+        # ``data`` is not a sequence of rankings; let the regular code path
+        # raise the appropriate error.
+        return False
+
+
+def _normalize_tied_ranking(ranking: Any) -> tuple[tuple[int, ...], ...]:
+    """Normalize a tied ranking into an ordered tuple of tie groups.
+
+    The accepted representations are all equivalent at runtime:
+
+    - a nested sequence of groups, e.g. ``((0, 1), (2,), (3, 4))`` or
+      ``[[0, 1], [2], {3, 4}]``;
+    - a flat strict ranking ``(0, 1, 2)``, interpreted as the sequence of
+      singleton groups ``((0,), (1,), (2,))``.
+
+    The order of items *within* a group is irrelevant and is preserved only
+    for deterministic iteration.
+    """
+    groups: list[tuple[int, ...]] = []
+    for block in ranking:
+        if _is_item_id(block):
+            groups.append((int(block),))
+        elif isinstance(block, (str, bytes)):
+            raise TypeError(
+                "tie groups must be sequences of integer item identifiers, "
+                f"got a {type(block).__name__} block: {block!r}"
+            )
+        else:
+            group = tuple(int(item) for item in block)
+            if len(group) == 0:
+                raise ValueError("tie groups must contain at least one item")
+            groups.append(group)
+    if len(groups) == 0:
+        raise ValueError("a ranking must contain at least one group")
+    return tuple(groups)
+
+
+def _logaddexp_scalar(a: float, b: float) -> float:
+    """Stable evaluation of ``log(exp(a) + exp(b))`` for Python floats."""
+    if a == -math.inf:
+        return b
+    if b == -math.inf:
+        return a
+    if a < b:
+        a, b = b, a
+    # ``b - a <= 0``; ``exp`` underflows gracefully for very large gaps.
+    return a + math.log1p(math.exp(b - a))
+
+
+def _log_tie_group_log_prob(log_weights: Sequence[float], log_context: float) -> float:
+    r"""Log-probability of a single ordered tie group.
+
+    Let :math:`G` be a tie group of size :math:`k`, with log-weights
+    :math:`\theta_i` and weights :math:`w_i = e^{\theta_i}`. The items in
+    :math:`G` are the next block of the ranking, and the later groups have
+    a total weight :math:`c` (``log_context = log c``; use ``-inf`` when
+    there are no later groups).
+
+    The event is the union of all :math:`k!` internal orderings, so its
+    probability is
+
+    .. math::
+
+       B(G; c) =
+         \sum_{\pi \in \mathrm{Perm}(G)}
+         \prod_{t=1}^{k}
+         \frac{w_{\pi_t}}
+              {c + \sum_{u=t}^{k} w_{\pi_u}}.
+
+    A subset dynamic program computes this sum without enumerating
+    permutations. For a subset :math:`S \subseteq G`, let ``f(S)`` be the
+    probability of completing the block when the items in ``S`` remain to be
+    selected:
+
+    .. math::
+
+       f(\varnothing) = 1,\qquad
+       f(S) = \sum_{i \in S}
+         \frac{w_i}{c + \sum_{j \in S} w_j}\, f(S \setminus \{i\}).
+
+    The recurrence is evaluated in log space with log-sum-exp, so it is
+    numerically stable and costs :math:`O(k\,2^k)` time and :math:`O(2^k)`
+    memory -- independent of the :math:`k!` permutations.
+    """
+    theta = [float(w) for w in log_weights]
+    k = len(theta)
+    n_masks = 1 << k
+    # log(sum_{i in mask} exp(theta_i)) for every subset mask.
+    log_weight_sum: list[float] = [-math.inf] * n_masks
+    # log f(mask); log f(0) = 0.
+    log_prob: list[float] = [-math.inf] * n_masks
+    log_prob[0] = 0.0
+    for mask in range(1, n_masks):
+        lowest_bit = mask & -mask
+        i = lowest_bit.bit_length() - 1
+        previous = mask ^ lowest_bit
+        log_weight_sum[mask] = _logaddexp_scalar(theta[i], log_weight_sum[previous])
+        # log(c + sum_{j in mask} w_j), common denominator for all
+        # transitions out of this state.
+        log_denominator = _logaddexp_scalar(log_context, log_weight_sum[mask])
+        accumulated = -math.inf
+        bits = mask
+        while bits:
+            bit = bits & -bits
+            j = bit.bit_length() - 1
+            submask = mask ^ bit
+            # log( w_j / (c + W(mask)) * f(mask without j) )
+            term = theta[j] - log_denominator + log_prob[submask]
+            accumulated = _logaddexp_scalar(accumulated, term)
+            bits ^= bit
+        log_prob[mask] = accumulated
+    return log_prob[n_masks - 1]
+
+
+def _log_likelihood_tied_ranking(ranking: Any, params_arr: NDArray[np.float64]) -> float:
+    """Log-probability of a single tied ranking (one ordered group sequence)."""
+    groups = _normalize_tied_ranking(ranking)
+    contributions: list[float] = []
+    # Log-weight of all items in groups strictly after the current one.
+    log_context = -math.inf
+    for group in reversed(groups):
+        log_weights = [float(params_arr[item]) for item in group]
+        contributions.append(_log_tie_group_log_prob(log_weights, log_context))
+        # The current group becomes part of the context for the preceding groups.
+        group_log_weight = -math.inf
+        for theta in log_weights:
+            group_log_weight = _logaddexp_scalar(group_log_weight, theta)
+        log_context = _logaddexp_scalar(log_context, group_log_weight)
+    return math.fsum(contributions)
+
+
+def _coerce_tied_ranking_data(data: Any) -> tuple[Any, ...]:
+    """Normalize the outer ``data`` argument to a tuple of rankings.
+
+    The library convention is ``data`` = sequence of observations. As a
+    convenience, a single *flat* strict ranking (a sequence of integer item
+    identifiers) passed without the outer wrapping sequence is accepted and
+    treated as one observation. A single grouped ranking such as
+    ``((0, 1), (2,))`` is ambiguous with a sequence of two strict rankings
+    and is therefore interpreted as data (use
+    :func:`log_likelihood_tied_ranking` for a single grouped event).
+    """
+    if isinstance(data, (str, bytes)):
+        raise TypeError("data must be a sequence of rankings, not a string")
+    try:
+        items = tuple(data)
+    except TypeError as exc:
+        raise TypeError("data must be a sequence of tied rankings") from exc
+    if items and _is_item_id(items[0]):
+        # ``data`` is a bare flat ranking, e.g. ``(0, 1, 2)``.
+        return (items,)
+    return items
+
+
+def log_likelihood_rankings_ties(data: TiedRankingData, params: ArrayLike) -> float:
+    r"""Compute the log-likelihood of rankings with ordered tie groups.
+
+    This is the tie-aware counterpart of :func:`log_likelihood_rankings`.
+    Each observation is an *ordered* sequence of tie groups: within a group
+    the items are tied (no ordering relation), while groups are strictly
+    ordered from most-preferred to least-preferred. For example::
+
+        data = [((0, 1), (2,), (3, 4))]
+
+    represents one observation in which items ``0`` and ``1`` occupy the
+    first two positions in either order, item ``2`` is third, and items
+    ``3`` and ``4`` occupy the last two positions in either order. Groups
+    may contain any number of items -- a group of 12 items is handled in
+    :math:`O(12 \cdot 2^{12})` operations, without enumerating the
+    :math:`12!` internal permutations.
+
+    Under the Plackett--Luce model, the probability of a tied ranking is the
+    total probability of all strict rankings compatible with the group
+    order (i.e. all orderings of the items inside each group). The returned
+    value is the logarithm of this event probability, summed over all
+    observations. It is invariant to the order in which items are listed
+    within a group and to adding a constant to every parameter (which only
+    changes the reference zero of the preference scale). When every group is
+    a singleton, the result is identical to
+    :func:`log_likelihood_rankings`.
+
+    A flat strict ranking such as ``(0, 1, 2)`` (passed as a single
+    observation or wrapped in the data sequence) is accepted and is treated
+    as the sequence of singleton groups ``((0,), (1,), (2,))``.
+
+    Parameters
+    ----------
+    data :
+        Sequence of tied rankings. Each tied ranking is a sequence of
+        groups, and each group is a sequence of integer item identifiers.
+        Item identifiers follow the same convention as elsewhere in
+        ``choix`` (consecutive integers from ``0`` to ``n_items - 1``).
+    params : array_like
+        Model parameters on the log scale :math:`\theta` (the exponential of
+        the weights).
+
+    Returns
+    -------
+    loglik : float
+        Total log-probability of the observed tied-ranking events.
+    """
+    params_arr = np.asarray(params, dtype=np.float64)
+    return math.fsum(
+        _log_likelihood_tied_ranking(ranking, params_arr)
+        for ranking in _coerce_tied_ranking_data(data)
+    )
+
+
+def log_likelihood_tied_ranking(ranking: TiedRanking, params: ArrayLike) -> float:
+    r"""Log-probability of a single ranking with ordered tie groups.
+
+    This is the one-observation counterpart of
+    :func:`log_likelihood_rankings_ties`: ``ranking`` is a sequence of tie
+    groups, e.g. ``((0, 1), (2,), (3, 4))``. See
+    :func:`log_likelihood_rankings_ties` for the model and numerical
+    details.
+    """
+    params_arr = np.asarray(params, dtype=np.float64)
+    return _log_likelihood_tied_ranking(ranking, params_arr)
+
+
+# Descriptive aliases for the tied-ranking likelihood.
+log_likelihood_tied_rankings = log_likelihood_rankings_ties
+log_likelihood_rankings_with_ties = log_likelihood_rankings_ties
+log_likelihood_ties = log_likelihood_rankings_ties
+log_likelihood_ranking_ties = log_likelihood_tied_ranking
 
 
 def log_likelihood_top1(data: Top1Data, params: NDArray[np.float64]) -> float:
