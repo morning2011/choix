@@ -7,6 +7,7 @@ from typing import Any, TypeVar
 import numpy as np
 from numpy.typing import NDArray
 
+from .components import fit_components
 from .convergence import NormOfDifferenceTest
 from .typing import PairwiseData, RankingData, Top1Data
 from .utils import exp_transform, log_transform
@@ -101,8 +102,33 @@ def mm_pairwise(
     -------
     params : numpy.ndarray
         The ML estimate of model parameters.
+
+    Raises
+    ------
+    UnidentifiableComparisonError
+        If ``alpha == 0`` and the comparison graph contains an item with no
+        comparisons, or a connected component with one-way/separated outcomes
+        (whose ML estimate diverges). This is a subclass of ``ValueError``.
+    RuntimeError
+        If the algorithm does not converge after ``max_iter`` iterations.
+
+    Notes
+    -----
+    Data whose comparison graph is disconnected (several groups of items that
+    are never compared across groups) is supported: each connected component
+    is fit independently, and the returned parameters contain the same
+    within-component estimates as a standalone fit of that component. With
+    ``alpha == 0``, components that do not admit a finite ML estimate raise
+    :class:`~choix.components.UnidentifiableComparisonError`.
     """
-    return _mm(n_items, data, initial_params, alpha, max_iter, tol, _mm_pairwise)
+    return fit_components(
+        n_items,
+        data,
+        "pairwise",
+        lambda k, local_data, init: _mm(k, local_data, init, alpha, max_iter, tol, _mm_pairwise),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
 
 def _mm_rankings(
@@ -163,8 +189,29 @@ def mm_rankings(
     -------
     params : numpy.ndarray
         The ML estimate of model parameters.
+
+    Raises
+    ------
+    UnidentifiableComparisonError
+        If ``alpha == 0`` and the comparison hypergraph contains an item
+        with no comparisons, or a component with one-way/separated outcomes.
+        This is a subclass of ``ValueError``.
+    RuntimeError
+        If the algorithm does not converge after ``max_iter`` iterations.
+
+    Notes
+    -----
+    Disconnected groups of rankings are fit independently per connected
+    component; each component's slice matches a standalone fit.
     """
-    return _mm(n_items, data, initial_params, alpha, max_iter, tol, _mm_rankings)
+    return fit_components(
+        n_items,
+        data,
+        "rankings",
+        lambda k, local_data, init: _mm(k, local_data, init, alpha, max_iter, tol, _mm_rankings),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
 
 def _mm_top1(
@@ -222,8 +269,29 @@ def mm_top1(
     -------
     params : numpy.ndarray
         The ML estimate of model parameters.
+
+    Raises
+    ------
+    UnidentifiableComparisonError
+        If ``alpha == 0`` and the comparison hypergraph contains an item
+        with no comparisons, or a component with one-way/separated outcomes.
+        This is a subclass of ``ValueError``.
+    RuntimeError
+        If the algorithm does not converge after ``max_iter`` iterations.
+
+    Notes
+    -----
+    Disconnected groups of top-1 lists are fit independently per connected
+    component; each component's slice matches a standalone fit.
     """
-    return _mm(n_items, data, initial_params, alpha, max_iter, tol, _mm_top1)
+    return fit_components(
+        n_items,
+        data,
+        "top1",
+        lambda k, local_data, init: _mm(k, local_data, init, alpha, max_iter, tol, _mm_top1),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
 
 def _choicerank(
@@ -294,10 +362,17 @@ def choicerank(
     """
     import networkx as nx
 
-    # Compute the (sparse) adjacency matrix.
+    # Compute the (sparse) adjacency matrix. `to_scipy_sparse_array` is the
+    # modern API (networkx >= 2.7); `to_scipy_sparse_matrix` was removed in
+    # networkx 3.4 and is the only option on older releases.
     n_items = len(digraph)
     nodes = np.arange(n_items)
-    adj = nx.to_scipy_sparse_matrix(digraph, nodelist=nodes, weight=weight)  # pyright: ignore[reportArgumentType]
+    to_sparse_array = getattr(nx, "to_scipy_sparse_array", None)
+    if to_sparse_array is not None:
+        adj = to_sparse_array(digraph, nodelist=nodes, weight=weight)
+    else:  # pragma: no cover - networkx < 2.7
+        to_sparse_matrix = getattr(nx, "to_scipy_sparse_matrix")
+        adj = to_sparse_matrix(digraph, nodelist=nodes, weight=weight)
     adj_t = adj.T.tocsr()
     # Process the data into a standard form.
     traffic_in = np.asarray(traffic_in)

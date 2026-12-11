@@ -5,6 +5,7 @@ from numpy.typing import NDArray
 from scipy.optimize import minimize
 from scipy.special import expit, logsumexp
 
+from .components import fit_components
 from .typing import PairwiseData, RankingData, Top1Data
 from .utils import softmax
 
@@ -214,10 +215,33 @@ def opt_pairwise(
     Raises
     ------
     ValueError
-        If the method is not "BFGS" or "Newton-CG".
+        If the method is not "BFGS" or "Newton-CG", or if ``alpha == 0`` and
+        the data contain an unidentifiable component (an item with no
+        comparisons or one-way/separated outcomes; see
+        :class:`~choix.components.UnidentifiableComparisonError`).
+
+    Notes
+    -----
+    Disconnected comparison groups are fit independently per connected
+    component and reassembled; each component's estimate matches a standalone
+    fit. With ``alpha > 0`` the isotropic Gaussian prior regularizes
+    otherwise-divergent or unobserved components.
     """
-    fcts = PairwiseFcts(data, alpha)
-    return _opt(n_items, fcts, method, initial_params, max_iter, tol)
+    return fit_components(
+        n_items,
+        data,
+        "pairwise",
+        lambda k, local_data, init: _opt(
+            k,
+            PairwiseFcts(local_data, alpha),
+            method,
+            init,
+            max_iter,
+            tol,
+        ),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
 
 def opt_rankings(
@@ -264,10 +288,30 @@ def opt_rankings(
     Raises
     ------
     ValueError
-        If the method is not "BFGS" or "Newton-CG".
+        If the method is not "BFGS" or "Newton-CG", or if ``alpha == 0`` and
+        the ranking hypergraph contains an unidentifiable component.
+
+    Notes
+    -----
+    Disconnected groups of rankings are fit independently per connected
+    component and reassembled; each component's estimate matches a standalone
+    fit.
     """
-    fcts = Top1Fcts.from_rankings(data, alpha)
-    return _opt(n_items, fcts, method, initial_params, max_iter, tol)
+    return fit_components(
+        n_items,
+        data,
+        "rankings",
+        lambda k, local_data, init: _opt(
+            k,
+            Top1Fcts.from_rankings(local_data, alpha),
+            method,
+            init,
+            max_iter,
+            tol,
+        ),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
 
 def opt_top1(
@@ -314,7 +358,27 @@ def opt_top1(
     Raises
     ------
     ValueError
-        If the method is not "BFGS" or "Newton-CG".
+        If the method is not "BFGS" or "Newton-CG", or if ``alpha == 0`` and
+        the top-1 hypergraph contains an unidentifiable component.
+
+    Notes
+    -----
+    Disconnected groups of top-1 lists are fit independently per connected
+    component and reassembled; each component's estimate matches a standalone
+    fit.
     """
-    fcts = Top1Fcts(data, alpha)
-    return _opt(n_items, fcts, method, initial_params, max_iter, tol)
+    return fit_components(
+        n_items,
+        data,
+        "top1",
+        lambda k, local_data, init: _opt(
+            k,
+            Top1Fcts(local_data, alpha),
+            method,
+            init,
+            max_iter,
+            tol,
+        ),
+        alpha=alpha,
+        initial_params=initial_params,
+    )

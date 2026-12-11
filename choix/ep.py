@@ -9,6 +9,7 @@ from numpy.linalg import norm
 from numpy.typing import NDArray
 from scipy.special import logsumexp
 
+from .components import split_pairwise
 from .typing import PairwiseData
 from .utils import SQRT2, SQRT2PI, inv_posdef, normal_cdf
 
@@ -109,7 +110,42 @@ def ep_pairwise(
         match_moments = _match_moments_probit
     else:
         raise ValueError("unknown model '{}'".format(model))
-    return _ep_pairwise(n_items, data, alpha, match_moments, max_iter, initial_state)
+
+    # The likelihood and the isotropic prior factorize over connected
+    # components of the comparison graph. Fit each component independently
+    # and reassemble the mean and a block-diagonal covariance matrix; this
+    # matches separate EP runs on each group (the prior keeps every component
+    # proper, including items with no comparisons).
+    splits = split_pairwise(n_items, data)
+    mean = np.zeros(n_items, dtype=np.float64)
+    cov = np.zeros((n_items, n_items), dtype=np.float64)
+    state_tau: NDArray[np.float64] | None = None
+    state_nu: NDArray[np.float64] | None = None
+    if initial_state is not None:
+        state_tau, state_nu = initial_state
+        state_tau = np.asarray(state_tau, dtype=np.float64)
+        state_nu = np.asarray(state_nu, dtype=np.float64)
+    for split in splits:
+        items = list(split.component.items)
+        local_state: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
+        record_idx = np.asarray(split.record_indices, dtype=np.intp)
+        if state_tau is not None and state_nu is not None:
+            local_state = (state_tau[record_idx].copy(), state_nu[record_idx].copy())
+        local_mean, local_cov = _ep_pairwise(
+            split.component.n_items,
+            split.data,
+            alpha,
+            match_moments,
+            max_iter,
+            local_state,
+        )
+        mean[items] = local_mean
+        cov[np.ix_(items, items)] = local_cov
+        # Preserve the in-place natural-parameter carry-over contract.
+        if local_state is not None and state_tau is not None and state_nu is not None:
+            state_tau[record_idx] = local_state[0]
+            state_nu[record_idx] = local_state[1]
+    return mean, cov
 
 
 def _ep_pairwise(

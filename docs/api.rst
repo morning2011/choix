@@ -17,6 +17,8 @@ Functions that :ref:`generate parameters and data <generators>`.
    :nosignatures:
 
    choix.probabilities
+   choix.connected_components
+   choix.UnidentifiableComparisonError
    choix.footrule_dist
    choix.kendalltau_dist
 
@@ -83,6 +85,8 @@ Utilities
 ---------
 
 .. autofunction:: choix.probabilities
+.. autofunction:: choix.connected_components
+.. autoexception:: choix.UnidentifiableComparisonError
 .. autofunction:: choix.footrule_dist
 .. autofunction:: choix.kendalltau_dist
 

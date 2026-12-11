@@ -5,6 +5,7 @@ from collections.abc import Callable
 import numpy as np
 from numpy.typing import NDArray
 
+from .components import fit_components
 from .convergence import NormOfDifferenceTest
 from .typing import PairwiseData, RankingData, Top1Data
 from .utils import exp_transform, log_transform, statdist
@@ -45,6 +46,20 @@ def _ilsr(
     raise RuntimeError("Did not converge after {} iterations".format(max_iter))
 
 
+def _lsr_pairwise_core(
+    n_items: int,
+    data: PairwiseData,
+    alpha: float = 0.0,
+    initial_params: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Single-component LSR step for pairwise data."""
+    weights, chain = _init_lsr(n_items, alpha, initial_params)
+    for winner, loser in data:
+        chain[loser, winner] += 1 / (weights[winner] + weights[loser])
+    chain -= np.diag(chain.sum(axis=1))
+    return log_transform(statdist(chain))
+
+
 def lsr_pairwise(
     n_items: int,
     data: PairwiseData,
@@ -65,6 +80,14 @@ def lsr_pairwise(
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
 
+    Disconnected comparison groups are handled by fitting each connected
+    component independently and reassembling the parameters; each component's
+    estimate is identical to a standalone call on that component. With
+    ``alpha == 0``, an item without comparisons or a one-way/separated
+    component raises
+    :class:`~choix.components.UnidentifiableComparisonError` (a
+    ``ValueError``).
+
     Parameters
     ----------
     n_items : int
@@ -81,11 +104,30 @@ def lsr_pairwise(
     params : numpy.ndarray
         An estimate of model parameters.
     """
-    weights, chain = _init_lsr(n_items, alpha, initial_params)
-    for winner, loser in data:
-        chain[loser, winner] += 1 / (weights[winner] + weights[loser])
-    chain -= np.diag(chain.sum(axis=1))
-    return log_transform(statdist(chain))
+    return fit_components(
+        n_items,
+        data,
+        "pairwise",
+        lambda k, local_data, init: _lsr_pairwise_core(k, local_data, alpha, init),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
+
+
+def _ilsr_pairwise_core(
+    n_items: int,
+    data: PairwiseData,
+    alpha: float,
+    initial_params: NDArray[np.float64] | None,
+    max_iter: int,
+    tol: float,
+) -> NDArray[np.float64]:
+    """Iterative LSR refinement on a single connected component."""
+
+    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
+        return _lsr_pairwise_core(n_items=n_items, data=data, alpha=alpha, initial_params=params)
+
+    return _ilsr(fun, initial_params, max_iter, tol)
 
 
 def ilsr_pairwise(
@@ -105,6 +147,11 @@ def ilsr_pairwise(
     The transition rates of the LSR Markov chain are initialized with
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
+
+    Disconnected comparison groups are fit independently per connected
+    component; each component's result matches a standalone I-LSR fit. With
+    ``alpha == 0``, unidentifiable components raise
+    :class:`~choix.components.UnidentifiableComparisonError`.
 
     Parameters
     ----------
@@ -127,11 +174,28 @@ def ilsr_pairwise(
     params : numpy.ndarray
         The ML estimate of model parameters.
     """
+    return fit_components(
+        n_items,
+        data,
+        "pairwise",
+        lambda k, local_data, init: _ilsr_pairwise_core(k, local_data, alpha, init, max_iter, tol),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
-    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
-        return lsr_pairwise(n_items=n_items, data=data, alpha=alpha, initial_params=params)
 
-    return _ilsr(fun, initial_params, max_iter, tol)
+def _lsr_pairwise_dense_core(
+    comp_mat: NDArray[np.float64],
+    alpha: float = 0.0,
+    initial_params: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Single-component LSR step for dense pairwise data."""
+    n_items = comp_mat.shape[0]
+    ws, chain = _init_lsr(n_items, alpha, initial_params)
+    denom = np.tile(ws, (n_items, 1))
+    chain += comp_mat.T / (denom + denom.T)
+    chain -= np.diag(chain.sum(axis=1))
+    return log_transform(statdist(chain))
 
 
 def lsr_pairwise_dense(
@@ -154,12 +218,15 @@ def lsr_pairwise_dense(
 
     The argument ``initial_params`` can be used to iteratively refine an
     existing parameter estimate (see the implementation of
-    :func:`~choix.ilsr_pairwise` for an idea on how this works). If it is set
-    to `None` (the default), the all-ones vector is used.
+    :func:`~choix.ilsr_pairwise_dense` for an idea on how this works). If it is
+    set to `None` (the default), the all-ones vector is used.
 
     The transition rates of the LSR Markov chain are initialized with
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
+
+    Disconnected blocks of the comparison matrix are handled independently
+    per connected component.
 
     Parameters
     ----------
@@ -175,12 +242,29 @@ def lsr_pairwise_dense(
     params : np.array
         An estimate of model parameters.
     """
-    n_items = comp_mat.shape[0]
-    ws, chain = _init_lsr(n_items, alpha, initial_params)
-    denom = np.tile(ws, (n_items, 1))
-    chain += comp_mat.T / (denom + denom.T)
-    chain -= np.diag(chain.sum(axis=1))
-    return log_transform(statdist(chain))
+    return fit_components(
+        comp_mat.shape[0],
+        comp_mat,
+        "dense",
+        lambda k, local_mat, init: _lsr_pairwise_dense_core(local_mat, alpha, init),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
+
+
+def _ilsr_pairwise_dense_core(
+    comp_mat: NDArray[np.float64],
+    alpha: float,
+    initial_params: NDArray[np.float64] | None,
+    max_iter: int,
+    tol: float,
+) -> NDArray[np.float64]:
+    """Iterative LSR refinement on a single dense connected component."""
+
+    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
+        return _lsr_pairwise_dense_core(comp_mat=comp_mat, alpha=alpha, initial_params=params)
+
+    return _ilsr(fun, initial_params, max_iter, tol)
 
 
 def ilsr_pairwise_dense(
@@ -207,6 +291,9 @@ def ilsr_pairwise_dense(
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
 
+    Disconnected blocks of the comparison matrix are fit independently per
+    connected component; each block matches a standalone fit.
+
     Parameters
     ----------
     comp_mat : np.array
@@ -226,11 +313,29 @@ def ilsr_pairwise_dense(
     params : numpy.ndarray
         The ML estimate of model parameters.
     """
+    return fit_components(
+        comp_mat.shape[0],
+        comp_mat,
+        "dense",
+        lambda k, local_mat, init: _ilsr_pairwise_dense_core(local_mat, alpha, init, max_iter, tol),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
-    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
-        return lsr_pairwise_dense(comp_mat=comp_mat, alpha=alpha, initial_params=params)
 
-    return _ilsr(fun, initial_params, max_iter, tol)
+def _rank_centrality_core(
+    n_items: int, data: PairwiseData, alpha: float = 0.0
+) -> NDArray[np.float64]:
+    """Single-component Rank Centrality estimate."""
+    _, chain = _init_lsr(n_items, alpha, None)
+    for winner, loser in data:
+        chain[loser, winner] += 1.0
+    # Transform the counts into ratios.
+    idx = chain > 0  # Indices (i,j) of non-zero entries.
+    chain[idx] = chain[idx] / (chain + chain.T)[idx]
+    # Finalize the Markov chain by adding the self-transition rate.
+    chain -= np.diag(chain.sum(axis=1))
+    return log_transform(statdist(chain))
 
 
 def rank_centrality(n_items: int, data: PairwiseData, alpha: float = 0.0) -> NDArray[np.float64]:
@@ -243,6 +348,10 @@ def rank_centrality(n_items: int, data: PairwiseData, alpha: float = 0.0) -> NDA
     The transition rates of the Rank Centrality Markov chain are initialized
     with ``alpha``. When ``alpha > 0``, this corresponds to a form of
     regularization (see :ref:`regularization` for details).
+
+    Disconnected comparison groups are handled independently per connected
+    component. With ``alpha == 0``, unidentifiable components raise
+    :class:`~choix.components.UnidentifiableComparisonError`.
 
     Parameters
     ----------
@@ -258,13 +367,30 @@ def rank_centrality(n_items: int, data: PairwiseData, alpha: float = 0.0) -> NDA
     params : numpy.ndarray
         An estimate of model parameters.
     """
-    _, chain = _init_lsr(n_items, alpha, None)
-    for winner, loser in data:
-        chain[loser, winner] += 1.0
-    # Transform the counts into ratios.
-    idx = chain > 0  # Indices (i,j) of non-zero entries.
-    chain[idx] = chain[idx] / (chain + chain.T)[idx]
-    # Finalize the Markov chain by adding the self-transition rate.
+    return fit_components(
+        n_items,
+        data,
+        "pairwise",
+        lambda k, local_data, init: _rank_centrality_core(k, local_data, alpha),
+        alpha=alpha,
+    )
+
+
+def _lsr_rankings_core(
+    n_items: int,
+    data: RankingData,
+    alpha: float = 0.0,
+    initial_params: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Single-component LSR step for ranking data."""
+    weights, chain = _init_lsr(n_items, alpha, initial_params)
+    for ranking in data:
+        sum_ = weights.take(ranking).sum()
+        for i, winner in enumerate(ranking[:-1]):
+            val = 1.0 / sum_
+            for loser in ranking[i + 1 :]:
+                chain[loser, winner] += val
+            sum_ -= weights[winner]
     chain -= np.diag(chain.sum(axis=1))
     return log_transform(statdist(chain))
 
@@ -289,6 +415,9 @@ def lsr_rankings(
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
 
+    Disconnected groups of rankings are handled independently per connected
+    component.
+
     Parameters
     ----------
     n_items : int
@@ -305,16 +434,30 @@ def lsr_rankings(
     params : numpy.ndarray
         An estimate of model parameters.
     """
-    weights, chain = _init_lsr(n_items, alpha, initial_params)
-    for ranking in data:
-        sum_ = weights.take(ranking).sum()
-        for i, winner in enumerate(ranking[:-1]):
-            val = 1.0 / sum_
-            for loser in ranking[i + 1 :]:
-                chain[loser, winner] += val
-            sum_ -= weights[winner]
-    chain -= np.diag(chain.sum(axis=1))
-    return log_transform(statdist(chain))
+    return fit_components(
+        n_items,
+        data,
+        "rankings",
+        lambda k, local_data, init: _lsr_rankings_core(k, local_data, alpha, init),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
+
+
+def _ilsr_rankings_core(
+    n_items: int,
+    data: RankingData,
+    alpha: float,
+    initial_params: NDArray[np.float64] | None,
+    max_iter: int,
+    tol: float,
+) -> NDArray[np.float64]:
+    """Iterative LSR refinement on a single connected ranking component."""
+
+    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
+        return _lsr_rankings_core(n_items=n_items, data=data, alpha=alpha, initial_params=params)
+
+    return _ilsr(fun, initial_params, max_iter, tol)
 
 
 def ilsr_rankings(
@@ -334,6 +477,9 @@ def ilsr_rankings(
     The transition rates of the LSR Markov chain are initialized with
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
+
+    Disconnected groups of rankings are fit independently per connected
+    component; each component's result matches a standalone fit.
 
     Parameters
     ----------
@@ -356,11 +502,30 @@ def ilsr_rankings(
     params : numpy.ndarray
         The ML estimate of model parameters.
     """
+    return fit_components(
+        n_items,
+        data,
+        "rankings",
+        lambda k, local_data, init: _ilsr_rankings_core(k, local_data, alpha, init, max_iter, tol),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
 
-    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
-        return lsr_rankings(n_items=n_items, data=data, alpha=alpha, initial_params=params)
 
-    return _ilsr(fun, initial_params, max_iter, tol)
+def _lsr_top1_core(
+    n_items: int,
+    data: Top1Data,
+    alpha: float = 0.0,
+    initial_params: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Single-component LSR step for top-1 data."""
+    weights, chain = _init_lsr(n_items, alpha, initial_params)
+    for winner, losers in data:
+        val = 1 / (weights.take(losers).sum() + weights[winner])
+        for loser in losers:
+            chain[loser, winner] += val
+    chain -= np.diag(chain.sum(axis=1))
+    return log_transform(statdist(chain))
 
 
 def lsr_top1(
@@ -383,6 +548,9 @@ def lsr_top1(
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
 
+    Disconnected groups of top-1 lists are handled independently per connected
+    component.
+
     Parameters
     ----------
     n_items : int
@@ -399,13 +567,30 @@ def lsr_top1(
     params : numpy.ndarray
         An estimate of model parameters.
     """
-    weights, chain = _init_lsr(n_items, alpha, initial_params)
-    for winner, losers in data:
-        val = 1 / (weights.take(losers).sum() + weights[winner])
-        for loser in losers:
-            chain[loser, winner] += val
-    chain -= np.diag(chain.sum(axis=1))
-    return log_transform(statdist(chain))
+    return fit_components(
+        n_items,
+        data,
+        "top1",
+        lambda k, local_data, init: _lsr_top1_core(k, local_data, alpha, init),
+        alpha=alpha,
+        initial_params=initial_params,
+    )
+
+
+def _ilsr_top1_core(
+    n_items: int,
+    data: Top1Data,
+    alpha: float,
+    initial_params: NDArray[np.float64] | None,
+    max_iter: int,
+    tol: float,
+) -> NDArray[np.float64]:
+    """Iterative LSR refinement on a single connected top-1 component."""
+
+    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
+        return _lsr_top1_core(n_items=n_items, data=data, alpha=alpha, initial_params=params)
+
+    return _ilsr(fun, initial_params, max_iter, tol)
 
 
 def ilsr_top1(
@@ -419,12 +604,15 @@ def ilsr_top1(
     """Compute the ML estimate of model parameters using I-LSR.
 
     This function computes the maximum-likelihood (ML) estimate of model
-    parameters given top-1 data (see :ref:`data-top1`), using the
-    iterative Luce Spectral Ranking algorithm [MG15]_.
+    parameters given top-1 data (see :ref:`data-top1`), using the iterative
+    Luce Spectral Ranking algorithm [MG15]_.
 
     The transition rates of the LSR Markov chain are initialized with
     ``alpha``. When ``alpha > 0``, this corresponds to a form of regularization
     (see :ref:`regularization` for details).
+
+    Disconnected groups of top-1 lists are fit independently per connected
+    component; each component's result matches a standalone fit.
 
     Parameters
     ----------
@@ -447,8 +635,11 @@ def ilsr_top1(
     params : numpy.ndarray
         The ML estimate of model parameters.
     """
-
-    def fun(params: NDArray[np.float64] | None) -> NDArray[np.float64]:
-        return lsr_top1(n_items=n_items, data=data, alpha=alpha, initial_params=params)
-
-    return _ilsr(fun, initial_params, max_iter, tol)
+    return fit_components(
+        n_items,
+        data,
+        "top1",
+        lambda k, local_data, init: _ilsr_top1_core(k, local_data, alpha, init, max_iter, tol),
+        alpha=alpha,
+        initial_params=initial_params,
+    )

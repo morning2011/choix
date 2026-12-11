@@ -1,6 +1,7 @@
 """inference algorithms for models based on Luce's choice axiom"""
 # Simply import functions defined in modules.
 
+from .components import UnidentifiableComparisonError, connected_components
 from .ep import ep_pairwise
 from .lsr import (
     ilsr_pairwise,
@@ -40,6 +41,8 @@ from .utils import (
 )
 
 __all__ = [
+    "UnidentifiableComparisonError",
+    "connected_components",
     "ep_pairwise",
     "ilsr_pairwise",
     "ilsr_pairwise_dense",
